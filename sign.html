@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign Hedera x402 Payment — Testnet Only</title>
+<style>
+  :root { color-scheme: dark; }
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 16px; background: #0b0e14; color: #e6e6e6; }
+  main { max-width: 640px; margin: 0 auto; }
+  h1 { font-size: 20px; margin: 8px 0; }
+  h2 { font-size: 15px; margin: 20px 0 8px; color: #9fd0ff; }
+  .warn { background: #3a2a12; border: 1px solid #a8741a; border-radius: 8px; padding: 10px 12px; font-size: 14px; }
+  .ok { background: #12331d; border: 1px solid #2e7d46; border-radius: 8px; padding: 10px 12px; font-size: 14px; }
+  .err { background: #3d1620; border: 1px solid #a83a4e; border-radius: 8px; padding: 10px 12px; font-size: 14px; white-space: pre-wrap; }
+  textarea, input { width: 100%; box-sizing: border-box; background: #11151f; color: #e6e6e6; border: 1px solid #2a3040; border-radius: 8px; padding: 10px; font-family: ui-monospace, monospace; font-size: 13px; }
+  textarea { min-height: 110px; }
+  button { background: #2f6fed; color: #fff; border: 0; border-radius: 8px; padding: 12px 18px; font-size: 15px; margin: 10px 8px 0 0; cursor: pointer; }
+  button.secondary { background: #232a3a; }
+  button:disabled { opacity: .5; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  td { padding: 5px 6px; border-bottom: 1px solid #232a3a; vertical-align: top; }
+  td.k { color: #8b93a5; width: 110px; }
+  td.v { font-family: ui-monospace, monospace; word-break: break-all; }
+  .hidden { display: none; }
+  #countdown.expired { color: #ff7b8a; font-weight: 700; }
+  small { color: #8b93a5; }
+</style>
+</head>
+<body>
+<main>
+  <h1>✍️ Sign Hedera x402 Payment</h1>
+  <div class="warn">
+    <strong>TESTNET ONLY.</strong> Your private key is used <strong>only inside this page, on
+    this device</strong> — it is never sent anywhere. This page makes no network calls except
+    loading a small open-source signing library (noble-curves) from a CDN. Close the page when
+    you are done.
+  </div>
+
+  <h2>1 · Paste the payment request</h2>
+  <p><small>Paste the full contents of <code>payment-request.json</code> (from
+  <code>npm run build-payment</code>), or just the unsigned transaction base64.</small></p>
+  <textarea id="reqInput" placeholder='{"kind":"hedera-x402-external-signing-request", …} or base64'></textarea>
+  <button id="loadBtn" class="secondary">Load request</button>
+
+  <div id="summaryBox" class="hidden">
+    <h2>Payment you are about to sign</h2>
+    <table id="summaryTable"></table>
+    <p id="countdown"></p>
+  </div>
+
+  <h2>2 · Your agent private key (ECDSA)</h2>
+  <input id="keyInput" type="password" autocomplete="off" spellcheck="false"
+         placeholder="HEX Encoded Private Key (0x…) — stays on this device">
+  <p><small>Use the <strong>HEX Encoded Private Key</strong> from the portal (starts
+  <code>0x…</code>). The DER format is also accepted. The key must belong to the
+  <em>From</em> account above. After signing, the page shows the public key derived from
+  what you entered so you can double-check it.</small></p>
+
+  <button id="signBtn">Sign transaction</button>
+  <div id="status"></div>
+
+  <div id="outBox" class="hidden">
+    <h2>3 · Signed transaction — copy this back</h2>
+    <textarea id="signedOut" readonly></textarea>
+    <button id="copyBtn" class="secondary">Copy signed transaction</button>
+    <p><small>Send this back in chat. A signed transaction is safe to share — it can only
+    ever execute this exact payment.</small></p>
+  </div>
+</main>
+
+<script type="module">
+'use strict';
+// Signing is done with @noble/curves only — no Hedera SDK in the browser
+// (its CDN bundles fail at sign time in multiple browsers). The algorithm
+// below reproduces the SDK's signature byte-for-byte (verified against
+// @hiero-ledger/sdk 2.90.1 in Node):
+//   TransactionList{ 1: Transaction{ 5: SignedTransaction{ 1: bodyBytes,
+//   2: SignatureMap{ 1: SignaturePair{ 1: pubKeyPrefix (compressed pubkey),
+//   6: ECDSA_secp256k1 sig } } } } }
+//   sig = secp256k1.sign(keccak256(bodyBytes), privKey, { prehash: false })
+const CURVES_URLS = [
+  'https://esm.sh/@noble/curves@1.9.7/secp256k1',
+  'https://cdn.jsdelivr.net/npm/@noble/curves@1.9.7/secp256k1/+esm',
+];
+const HASHES_URLS = [
+  'https://esm.sh/@noble/hashes@1.8.0/sha3',
+  'https://cdn.jsdelivr.net/npm/@noble/hashes@1.8.0/sha3/+esm',
+];
+async function importFirst(urls, check) {
+  let lastErr;
+  for (const url of urls) {
+    try {
+      const mod = await import(/* @vite-ignore */ url);
+      if (check(mod)) return mod;
+      lastErr = new Error('module loaded but expected export missing: ' + url);
+    } catch (e) { lastErr = e; }
+  }
+  throw lastErr ?? new Error('could not load signing library');
+}
+let libsPromise = null;
+function loadLibs() {
+  if (!libsPromise) {
+    libsPromise = (async () => {
+      const curves = await importFirst(CURVES_URLS, (m) => typeof m.secp256k1 === 'object');
+      const hashes = await importFirst(HASHES_URLS, (m) => typeof m.keccak_256 === 'function');
+      return { secp256k1: curves.secp256k1, keccak_256: hashes.keccak_256 };
+    })();
+  }
+  return libsPromise;
+}
+
+// ---------- tiny protobuf codec (length-delimited + varint only) ----------
+function readVarint(buf, off) {
+  let v = 0n, s = 0n;
+  while (true) {
+    const b = buf[off++];
+    v |= BigInt(b & 0x7f) << s;
+    if (!(b & 0x80)) break;
+    s += 7n;
+  }
+  return [v, off];
+}
+function parseFields(buf) {
+  const out = [];
+  let off = 0;
+  while (off < buf.length) {
+    let tag; [tag, off] = readVarint(buf, off);
+    const num = Number(tag >> 3n), wt = Number(tag & 7n);
+    if (wt === 2) {
+      let len; [len, off] = readVarint(buf, off);
+      out.push({ num, wt, val: buf.subarray(off, off + Number(len)) });
+      off += Number(len);
+    } else if (wt === 0) {
+      let val; [val, off] = readVarint(buf, off);
+      out.push({ num, wt, val });
+    } else if (wt === 5) { out.push({ num, wt, val: buf.subarray(off, off + 4) }); off += 4; }
+    else if (wt === 1) { out.push({ num, wt, val: buf.subarray(off, off + 8) }); off += 8; }
+    else throw new Error('unsupported wire type ' + wt);
+  }
+  return out;
+}
+function varintBytes(v) {
+  const out = [];
+  let x = BigInt(v);
+  do { let b = Number(x & 0x7fn); x >>= 7n; if (x) b |= 0x80; out.push(b); } while (x);
+  return Uint8Array.from(out);
+}
+function fieldBytes(num, payload) {
+  const tag = varintBytes((BigInt(num) << 3n) | 2n);
+  const len = varintBytes(payload.length);
+  const out = new Uint8Array(tag.length + len.length + payload.length);
+  out.set(tag, 0); out.set(len, tag.length); out.set(payload, tag.length + len.length);
+  return out;
+}
+function concat(...parts) {
+  const total = parts.reduce((a, p) => a + p.length, 0);
+  const out = new Uint8Array(total);
+  let o = 0;
+  for (const p of parts) { out.set(p, o); o += p.length; }
+  return out;
+}
+
+// ---------- helpers ----------
+const $ = (id) => document.getElementById(id);
+let currentUnsignedB64 = null;
+let countdownTimer = null;
+
+function b64ToBytes(b64) {
+  const bin = atob(b64.replace(/\s+/g, ''));
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+function bytesToB64(bytes) {
+  let bin = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+function hexToBytes(hex) {
+  const h = hex.replace(/^0x/i, '');
+  if (h.length % 2 || /[^0-9a-fA-F]/.test(h)) throw new Error('key is not valid hex');
+  const out = new Uint8Array(h.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(h.substr(i * 2, 2), 16);
+  return out;
+}
+function bytesToHex(bytes) {
+  return [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+function setStatus(html, cls) {
+  const el = $('status');
+  el.innerHTML = html ? `<div class="${cls}">${html}</div>` : '';
+}
+function row(k, v) {
+  return `<tr><td class="k">${k}</td><td class="v">${v ?? '—'}</td></tr>`;
+}
+function fmtAmount(req) {
+  if (req.asset === '0.0.0' && req.amount != null) {
+    return `${req.amount} tinybar (${Number(BigInt(req.amount)) / 1e8} HBAR)`;
+  }
+  return req.amount != null ? `${req.amount} atomic units of ${req.asset}` : '—';
+}
+function renderSummary(req) {
+  $('summaryTable').innerHTML =
+    row('Network', req.network) +
+    row('Service', req.resourceUrl || req.serviceUrl) +
+    row('From', req.from) +
+    row('To', req.to) +
+    row('Amount', fmtAmount(req)) +
+    row('Fee payer', req.feePayer) +
+    row('Tx id', req.transactionId);
+  $('summaryBox').classList.remove('hidden');
+  clearInterval(countdownTimer);
+  const cd = $('countdown');
+  if (req.expiresAt) {
+    const tick = () => {
+      const left = Math.floor((new Date(req.expiresAt).getTime() - Date.now()) / 1000);
+      if (left <= 0) {
+        cd.textContent = '⚠️ This request has EXPIRED — ask for a fresh payment request.';
+        cd.className = 'expired';
+        clearInterval(countdownTimer);
+      } else {
+        cd.textContent = `⏳ Valid for ${left}s more (expires ${req.expiresAt}). Sign promptly.`;
+        cd.className = '';
+      }
+    };
+    tick();
+    countdownTimer = setInterval(tick, 1000);
+  } else {
+    cd.textContent = '';
+  }
+}
+
+$('loadBtn').addEventListener('click', () => {
+  setStatus('');
+  $('outBox').classList.add('hidden');
+  const raw = $('reqInput').value.trim();
+  if (!raw) { setStatus('Paste a payment request first.', 'err'); return; }
+  try {
+    if (raw.startsWith('{')) {
+      const parsed = JSON.parse(raw);
+      if (typeof parsed.unsignedTransaction !== 'string' || !parsed.unsignedTransaction) {
+        throw new Error('JSON has no unsignedTransaction field — paste payment-request.json from build-payment.');
+      }
+      currentUnsignedB64 = parsed.unsignedTransaction;
+      renderSummary(parsed);
+      setStatus('Request loaded. Check the payment details, then enter your key and sign.', 'ok');
+    } else {
+      currentUnsignedB64 = raw.replace(/\s+/g, '');
+      $('summaryBox').classList.add('hidden');
+      setStatus('Base64 request loaded. Enter your key and sign.', 'ok');
+    }
+  } catch (e) {
+    setStatus('Could not parse the request: ' + (e?.message ?? e), 'err');
+  }
+});
+
+function parsePrivateKey(keyRaw) {
+  const clean = keyRaw.replace(/\s+/g, '');
+  // DER-encoded ECDSA key (portal "DER Encoded Private Key", starts 3030…):
+  // the raw 32-byte key is the trailing 32 bytes.
+  if (/^3030[0-9a-fA-F]+$/.test(clean) && clean.length > 64) {
+    return hexToBytes(clean.slice(-64));
+  }
+  const bytes = hexToBytes(clean);
+  if (bytes.length !== 32) {
+    throw new Error(`expected a 32-byte ECDSA key, got ${bytes.length} bytes — use the HEX Encoded Private Key from the portal`);
+  }
+  return bytes;
+}
+
+function signTransactionList(unsignedBytes, priv, secp256k1, keccak_256) {
+  const pub = secp256k1.getPublicKey(priv, true); // compressed, 33 bytes
+  const top = parseFields(unsignedBytes);
+  const signedTxs = top.map((entry) => {
+    if (entry.num !== 1) throw new Error('unexpected TransactionList field ' + entry.num);
+    const txFields = parseFields(entry.val);
+    const stField = txFields.find((f) => f.num === 5);
+    if (!stField) throw new Error('transaction has no signedTransactionBytes');
+    const stFields = parseFields(stField.val);
+    const bodyField = stFields.find((f) => f.num === 1);
+    if (!bodyField) throw new Error('signed transaction has no bodyBytes');
+    const bodyBytes = bodyField.val;
+    const digest = keccak_256(bodyBytes);
+    const sig = secp256k1.sign(digest, priv, { prehash: false }).toCompactRawBytes();
+    if (!secp256k1.verify(sig, digest, pub)) throw new Error('signature self-check failed');
+    const sigPair = concat(fieldBytes(1, pub), fieldBytes(6, sig));
+    const sigMap = fieldBytes(1, sigPair);
+    const signedTx = concat(fieldBytes(1, bodyBytes), fieldBytes(2, sigMap));
+    return fieldBytes(1, fieldBytes(5, signedTx));
+  });
+  return { signedBytes: concat(...signedTxs), pub };
+}
+
+$('signBtn').addEventListener('click', async () => {
+  setStatus('');
+  if (!currentUnsignedB64) { setStatus('Load a payment request first (step 1).', 'err'); return; }
+  const keyRaw = $('keyInput').value.trim();
+  if (!keyRaw) { setStatus('Enter your agent private key (step 2).', 'err'); return; }
+  const btn = $('signBtn');
+  btn.disabled = true;
+  try {
+    setStatus('Signing locally on this device…', 'ok');
+    const { secp256k1, keccak_256 } = await loadLibs();
+    const priv = parsePrivateKey(keyRaw);
+    const { signedBytes, pub } = signTransactionList(
+      b64ToBytes(currentUnsignedB64), priv, secp256k1, keccak_256);
+    $('signedOut').value = bytesToB64(signedBytes);
+    $('outBox').classList.remove('hidden');
+    setStatus(
+      `✅ Signed locally.<br>` +
+      `Derived public key: <code>${bytesToHex(pub)}</code> (must belong to the From account)<br>` +
+      `Signature self-check: ✓ valid`,
+      'ok',
+    );
+    $('keyInput').value = '';
+  } catch (e) {
+    setStatus('Signing failed: ' + (e?.message ?? e), 'err');
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$('copyBtn').addEventListener('click', async () => {
+  $('signedOut').select();
+  try { await navigator.clipboard.writeText($('signedOut').value); } catch { document.execCommand('copy'); }
+});
+</script>
+</body>
+</html>
