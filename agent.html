@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hedera x402 Browser Agent — Pay &amp; Get Brief (Testnet Only)</title>
+<style>
+  :root { color-scheme: dark; }
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 16px; background: #0b0e14; color: #e6e6e6; }
+  main { max-width: 640px; margin: 0 auto; }
+  h1 { font-size: 20px; margin: 8px 0; }
+  h2 { font-size: 15px; margin: 20px 0 8px; color: #9fd0ff; }
+  .warn { background: #3a2a12; border: 1px solid #a8741a; border-radius: 8px; padding: 10px 12px; font-size: 14px; }
+  .ok { background: #12331d; border: 1px solid #2e7d46; border-radius: 8px; padding: 10px 12px; font-size: 14px; }
+  .err { background: #3d1620; border: 1px solid #a83a4e; border-radius: 8px; padding: 10px 12px; font-size: 14px; white-space: pre-wrap; }
+  input { width: 100%; box-sizing: border-box; background: #11151f; color: #e6e6e6; border: 1px solid #2a3040; border-radius: 8px; padding: 10px; font-family: ui-monospace, monospace; font-size: 13px; margin-bottom: 8px; }
+  label { font-size: 13px; color: #8b93a5; display: block; margin: 10px 0 4px; }
+  button { background: #2f6fed; color: #fff; border: 0; border-radius: 8px; padding: 12px 18px; font-size: 15px; margin: 10px 8px 0 0; cursor: pointer; }
+  button:disabled { opacity: .5; }
+  pre { background: #11151f; border: 1px solid #2a3040; border-radius: 8px; padding: 10px; font-size: 12.5px; white-space: pre-wrap; word-break: break-word; max-height: 320px; overflow: auto; }
+  #log { font-family: ui-monospace, monospace; font-size: 13px; line-height: 1.55; }
+  #log div { border-bottom: 1px solid #1b2130; padding: 3px 0; }
+  #countdown { font-family: ui-monospace, monospace; font-size: 14px; margin: 8px 0 0; }
+  #countdown.expired { color: #ff7b8a; font-weight: 700; }
+  .hidden { display: none; }
+  small { color: #8b93a5; }
+  a { color: #9fd0ff; }
+  code { font-family: ui-monospace, monospace; }
+</style>
+</head>
+<body>
+<main>
+  <h1>🤖 Hedera x402 Browser Agent</h1>
+  <div class="warn">
+    <strong>TESTNET ONLY.</strong> Your private key is used <strong>only inside this page, on
+    this device</strong> — it is never sent anywhere. This page makes no network calls except
+    loading the Hedera SDK from a CDN and talking to the trade-brief service on this same
+    origin. <strong>Close this page when you are done.</strong>
+  </div>
+
+  <h2>Service &amp; agent account</h2>
+  <label for="serviceInput">Service URL (same origin by default)</label>
+  <input id="serviceInput" type="text" autocomplete="off" spellcheck="false">
+  <label for="agentInput">Agent account id (the payer — public, not a key)</label>
+  <input id="agentInput" type="text" autocomplete="off" spellcheck="false" placeholder="0.0.xxxxxxxx">
+
+  <h2>Agent private key (ECDSA, hex)</h2>
+  <input id="keyInput" type="password" autocomplete="off" spellcheck="false"
+         placeholder="0x… or hex — stays on this device">
+  <p><small>The key must belong to the agent account above. Everything — discovery, the 402
+  handshake, building + signing the Hedera transfer, and the paid retry — happens in this
+  page with one click, well inside the transaction's ~120 s validity window.</small></p>
+
+  <button id="payBtn">Pay &amp; Get Brief</button>
+  <p id="countdown"></p>
+
+  <h2>Status</h2>
+  <div id="log"></div>
+  <div id="status"></div>
+
+  <div id="resultBox" class="hidden">
+    <h2>📰 Trade brief</h2>
+    <pre id="briefOut"></pre>
+    <div id="settleOut"></div>
+  </div>
+</main>
+
+<script>
+'use strict';
+// Pinned to @hiero-ledger/sdk 2.90.1 — the exact version the project uses.
+const SDK_URLS = [
+  'https://cdn.jsdelivr.net/npm/@hiero-ledger/sdk@2.90.1/+esm',
+  'https://esm.sh/@hiero-ledger/sdk@2.90.1',
+];
+let sdkPromise = null;
+function loadSdk() {
+  if (!sdkPromise) {
+    sdkPromise = (async () => {
+      let lastErr;
+      for (const url of SDK_URLS) {
+        try {
+          const mod = await import(/* @vite-ignore */ url);
+          if (typeof mod.Transaction === 'function' && typeof mod.PrivateKey === 'function') return mod;
+          lastErr = new Error('SDK module loaded but Transaction/PrivateKey missing: ' + url);
+        } catch (e) { lastErr = e; }
+      }
+      throw lastErr ?? new Error('Could not load the Hedera SDK from any CDN');
+    })();
+  }
+  return sdkPromise;
+}
+
+const $ = (id) => document.getElementById(id);
+const NETWORK = 'hedera:testnet';
+let countdownTimer = null;
+
+// Prefill: service = this origin; agent id from ?agent=0.0.xxxxxxxx.
+$('serviceInput').value = location.origin;
+const agentParam = new URLSearchParams(location.search).get('agent');
+if (agentParam) $('agentInput').value = agentParam;
+
+function bytesToB64(bytes) {
+  let bin = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+function b64ToBytes(b64) {
+  const bin = atob(b64.replace(/\s+/g, ''));
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+function encodeJsonB64(obj) {
+  return bytesToB64(new TextEncoder().encode(JSON.stringify(obj)));
+}
+function decodeJsonB64(b64) {
+  return JSON.parse(new TextDecoder().decode(b64ToBytes(b64)));
+}
+function log(line) {
+  const div = document.createElement('div');
+  div.textContent = line;
+  $('log').appendChild(div);
+}
+function setStatus(html, cls) {
+  const el = $('status');
+  el.innerHTML = html ? `<div class="${cls}">${html}</div>` : '';
+}
+function startCountdown(expiresAtMs) {
+  clearInterval(countdownTimer);
+  const cd = $('countdown');
+  const tick = () => {
+    const left = Math.floor((expiresAtMs - Date.now()) / 1000);
+    if (left <= 0) {
+      cd.textContent = '⚠️ Transaction validity window has closed — if the payment did not settle, just click Pay & Get Brief again.';
+      cd.className = 'expired';
+      clearInterval(countdownTimer);
+    } else {
+      cd.textContent = `⏳ Transaction valid for ${left}s more — submitting…`;
+      cd.className = '';
+    }
+  };
+  tick();
+  countdownTimer = setInterval(tick, 500);
+}
+function stopCountdown(msg) {
+  clearInterval(countdownTimer);
+  const cd = $('countdown');
+  cd.textContent = msg ?? '';
+  cd.className = '';
+}
+
+$('payBtn').addEventListener('click', async () => {
+  const btn = $('payBtn');
+  btn.disabled = true;
+  setStatus('');
+  $('resultBox').classList.add('hidden');
+  $('log').innerHTML = '';
+  stopCountdown('');
+  try {
+    const serviceUrl = $('serviceInput').value.trim().replace(/\/+$/, '');
+    const agentId = $('agentInput').value.trim();
+    const keyRaw = $('keyInput').value.trim().replace(/^0x/i, '');
+    if (!serviceUrl) throw new Error('Service URL is empty.');
+    if (!agentId) throw new Error('Agent account id is empty (use ?agent=0.0.… in the URL or type it).');
+    if (!keyRaw) throw new Error('Enter the agent private key.');
+
+    // 1) Discover the service (same-origin).
+    log('🔎 Discovering service…');
+    const cardRes = await fetch(`${serviceUrl}/.well-known/agent-service.json`);
+    if (!cardRes.ok) throw new Error(`Discovery failed: HTTP ${cardRes.status}`);
+    const card = await cardRes.json();
+    log(`🔎 Discovered "${card.name}": ${card.priceDisplay} per call on ${card.network}, asset ${card.asset}, payTo ${card.payTo}`);
+
+    // 2) Unpaid call → expect HTTP 402 with PAYMENT-REQUIRED.
+    log('💳 Calling /brief unpaid — expecting HTTP 402…');
+    const briefPath = (card.endpoints && card.endpoints.brief) || '/brief';
+    const res402 = await fetch(`${serviceUrl}${briefPath}`);
+    if (res402.status !== 402) throw new Error(`Expected HTTP 402 from ${briefPath}, got ${res402.status}`);
+    const requiredHeader = res402.headers.get('PAYMENT-REQUIRED');
+    if (!requiredHeader) throw new Error('402 response is missing the PAYMENT-REQUIRED header');
+    const paymentRequired = decodeJsonB64(requiredHeader);
+    // Mirror x402Client.selectPaymentRequirements: exact + hedera:testnet.
+    const accepted = (paymentRequired.accepts ?? []).find(
+      (a) => a.scheme === 'exact' && a.network === NETWORK,
+    );
+    if (!accepted) throw new Error(`No exact/${NETWORK} entry in the 402 accepts[]`);
+    const feePayer = accepted.extra?.feePayer;
+    if (typeof feePayer !== 'string') {
+      throw new Error('feePayer missing from the 402 requirements (this page only talks to the service, so it cannot fall back to the facilitator /supported)');
+    }
+    log(`💳 402 received: pay ${accepted.amount} of asset ${accepted.asset} to ${accepted.payTo} (feePayer ${feePayer})`);
+
+    // 3) Build + freeze the TransferTransaction EXACTLY as
+    //    scripts/build-payment.js (mirroring @x402/hedera's signer).
+    log('🛠️ Loading Hedera SDK and building the transfer…');
+    const sdk = await loadSdk();
+    const { AccountId, Client, Hbar, TokenId, TransactionId, TransferTransaction, PrivateKey, Transaction } = sdk;
+    const amount = BigInt(accepted.amount);
+    if (amount <= 0n) throw new Error('amount must be greater than zero');
+    const payer = AccountId.fromString(agentId);
+    const payTo = AccountId.fromString(accepted.payTo);
+    const tx = new TransferTransaction();
+    if (accepted.asset === '0.0.0') {
+      tx.addHbarTransfer(payer, Hbar.fromTinybars((-amount).toString()));
+      tx.addHbarTransfer(payTo, Hbar.fromTinybars(amount.toString()));
+    } else {
+      const tokenId = TokenId.fromString(accepted.asset);
+      tx.addTokenTransfer(tokenId, payer, -amount);
+      tx.addTokenTransfer(tokenId, payTo, amount);
+    }
+    tx.setTransactionId(TransactionId.generate(AccountId.fromString(feePayer)));
+    const client = Client.forTestnet();
+    try {
+      tx.freezeWith(client);
+    } finally {
+      client.close();
+    }
+    const vs = tx.transactionId.validStart;
+    const expiresAtMs = Number(vs.seconds.toString()) * 1000 + Math.floor(Number(vs.nanos.toString()) / 1e6) + 120 * 1000;
+    startCountdown(expiresAtMs);
+    log(`🛠️ Transaction built + frozen: ${tx.transactionId.toString()} (valid ~120 s)`);
+
+    // 4) Sign locally with the entered key. The key never leaves this page.
+    const key = PrivateKey.fromStringECDSA(keyRaw);
+    const signed = await tx.sign(key);
+    const signedB64 = bytesToB64(signed.toBytes());
+    const verifyTx = Transaction.fromBytes(b64ToBytes(signedB64));
+    if (!key.publicKey.verifyTransaction(verifyTx)) {
+      throw new Error('Signature self-check FAILED — the key does not match this transaction. Not submitting.');
+    }
+    $('keyInput').value = '';
+    log(`✍️ Signed locally (public key ${key.publicKey.toStringRaw()}) — key cleared from the form`);
+
+    // 5) Rebuild the PAYMENT-SIGNATURE header EXACTLY as
+    //    scripts/submit-payment.js (same shape/key order as x402Client).
+    const paymentPayload = {
+      x402Version: paymentRequired.x402Version,
+      payload: { transaction: signedB64 },
+      extensions: paymentRequired.extensions,
+      resource: paymentRequired.resource,
+      accepted,
+    };
+    const header = encodeJsonB64(paymentPayload);
+
+    // 6) Paid retry.
+    log('📤 Submitting signed payment — facilitator verifies + settles…');
+    const res = await fetch(`${serviceUrl}${briefPath}`, {
+      headers: { 'PAYMENT-SIGNATURE': header },
+    });
+    if (!res.ok) throw new Error(`Brief request failed: HTTP ${res.status} — ${await res.text()}`);
+    const brief = await res.json();
+    stopCountdown('');
+    log('📰 Brief received');
+
+    $('briefOut').textContent = JSON.stringify(brief, null, 2);
+    $('resultBox').classList.remove('hidden');
+
+    // 7) Settlement proof from PAYMENT-RESPONSE (base64 JSON, as decoded by
+    //    @x402/fetch's decodePaymentResponseHeader).
+    let settlement = null;
+    const responseHeader = res.headers.get('PAYMENT-RESPONSE') ?? res.headers.get('X-PAYMENT-RESPONSE');
+    if (responseHeader) {
+      try { settlement = decodeJsonB64(responseHeader); } catch { /* non-fatal */ }
+    }
+    if (settlement?.transaction) {
+      const hashscan = `https://hashscan.io/testnet/transaction/${settlement.transaction.replace('@', '-')}`;
+      log(`✅ Settled on ${settlement.network}: tx ${settlement.transaction}`);
+      $('settleOut').innerHTML =
+        `<div class="ok">✅ Settled on ${settlement.network}: tx <code>${settlement.transaction}</code><br>` +
+        `HashScan: <a href="${hashscan}" target="_blank" rel="noopener">${hashscan}</a></div>`;
+    } else {
+      log('✅ Paid — no settlement header returned');
+      $('settleOut').innerHTML = '<div class="ok">✅ Paid — no settlement header returned.</div>';
+    }
+    setStatus('Done. You can close this page now.', 'ok');
+  } catch (e) {
+    stopCountdown('');
+    log('✗ Failed: ' + (e?.message ?? e));
+    setStatus('Payment failed: ' + (e?.message ?? e), 'err');
+  } finally {
+    btn.disabled = false;
+  }
+});
+</script>
+</body>
+</html>
