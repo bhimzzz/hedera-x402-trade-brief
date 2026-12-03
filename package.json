@@ -1,0 +1,30 @@
+{
+  "dependencies": {
+    "@hiero-ledger/sdk": "2.90.1",
+    "@noble/curves": "^1.9.7",
+    "@x402/core": "^2.18.0",
+    "@x402/express": "^2.18.0",
+    "@x402/fetch": "^2.18.0",
+    "@x402/hedera": "^2.18.0",
+    "dotenv": "^16.4.5",
+    "express": "^4.21.2"
+  },
+  "description": "x402-gated trade-brief service + autonomous paying agent on Hedera Testnet (ETHGlobal Agentic Markets, Hedera AI & Agentic Payments track)",
+  "engines": {
+    "node": ">=20"
+  },
+  "name": "hedera-x402-trade-brief",
+  "private": true,
+  "scripts": {
+    "associate": "node scripts/associate-token.js",
+    "build-payment": "node scripts/build-payment.js",
+    "dry-run": "node scripts/dry-run.js",
+    "dry-run-split": "node scripts/dry-run-split.js",
+    "sign-payment": "node scripts/sign-payment.js",
+    "start:agent": "node agent/agent.js",
+    "start:service": "node service/server.js",
+    "submit-payment": "node scripts/submit-payment.js"
+  },
+  "type": "module",
+  "version": "0.1.0"
+}
